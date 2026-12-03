@@ -205,6 +205,11 @@ struct FileInfo {
     string filename;
     int fd;
     off_t size;
+    // Lazily-opened buffered (non-O_DIRECT) read fd. The O_DIRECT backends
+    // (AIO/URING) open `fd` with O_DIRECT, whose NFS throughput is poor for the
+    // oversize host-fallback path. `buffered_fd` is opened on demand and used by
+    // stream_tensor to read the host block from the page cache. -1 when unset.
+    int buffered_fd = -1;
 };
 
 // Transient submission parameters; persistent IO parameters live in chunk.io_state.

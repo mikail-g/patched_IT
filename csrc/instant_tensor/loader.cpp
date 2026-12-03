@@ -1,7 +1,12 @@
 #include <instant_tensor/loader.hpp>
 #include <cerrno>
 #include <cstring>
+#include <atomic>
+#include <exception>
+#include <fcntl.h>
 #include <mutex>
+#include <thread>
+#include <vector>
 #include <unistd.h>
 
 namespace instanttensor {
@@ -426,6 +431,12 @@ void Loader::close(CloseArgs args) {
     this->destroy_buffer();
     auto t2 = std::chrono::high_resolution_clock::now();
     this->io_backend->close_files();
+    for (auto &f : this->file_info) {
+        if (f.buffered_fd >= 0) {
+            ::close(f.buffered_fd);
+            f.buffered_fd = -1;
+        }
+    }
     auto t3 = std::chrono::high_resolution_clock::now();
     // this->destroy_comm();
     auto t4 = std::chrono::high_resolution_clock::now();
@@ -639,7 +650,6 @@ void Loader::stream_tensor(const StreamTensorArgs &args) {
             "(oversize) tensors."));
     }
 
-    const size_t depth = this->io_depth;
     const size_t tile = this->rank_chunk_size; // page-aligned read tile == one host window
     const size_t align = this->rank_alignment; // PAGE_SIZE
     const size_t fs = this->file_info[args.file_index].size;
@@ -655,50 +665,120 @@ void Loader::stream_tensor(const StreamTensorArgs &args) {
     const size_t X0 = ROUND_DOWN(slice_file_lo, align);
     const size_t X1 = ROUND_UP(slice_file_hi, align);
     const size_t num_windows = DIV_CEIL(X1 - X0, tile);
+    if (num_windows == 0) {
+        return;
+    }
 
-    // This rank reads its slice with bounded synchronous `pread()` calls on the
-    // loader thread, one page-aligned window at a time, then copies the slice
-    // bytes (host -> host) into `dst`. Because the reads never go through the
-    // shared asynchronous IO thread / io_uring ring used by the ring-buffer path,
-    // they cannot stall against that path under a multi-process load, which is what
-    // made the earlier io_thread-based implementation hang. The staging buffer stays
-    // bounded (at most `tile` bytes in flight) regardless of the tensor size.
-    int fd = this->file_info[args.file_index].fd;
-    char *slot = (char*)this->host_buffer;
-    size_t windows_read = 0;
-    for (size_t w = 0; w < num_windows; ++w) {
+    // Host-fallback reads are independent (each window writes a disjoint region
+    // of `dst`), so they are parallelized across a small bounded set of worker
+    // threads, one page-aligned staging slot per thread (drawn from the existing
+    // `io_depth * tile` host_buffer). This restores sustained I/O throughput that
+    // a single serial `pread()` per window starves (global one window in flight).
+    // The reads are plain synchronous `pread()` calls on independent threads --
+    // NOT the shared async io_uring/AIO ring used by the ring-buffer path -- so
+    // they cannot stall against that path under a multi-process load (the reason
+    // the earlier shared-thread implementation hung). Staging stays bounded: at
+    // most `num_threads * tile` bytes in flight regardless of the tensor size.
+    // The O_DIRECT backends open `fd` with O_DIRECT, which is very slow on NFS
+    // for these host-fallback (oversize) reads (hard ~100 MB/s server ceiling,
+    // regardless of concurrency), even though the data is page cache resident.
+    // Read the oversize slice through a buffered (non-O_DIRECT) fd instead so the
+    // reads hit the page cache. Lazily open it once per file; reuse across tensors.
+    FileInfo &fi = this->file_info[args.file_index];
+    int fd = fi.fd;
+    // Only the O_DIRECT backends (`AIO`, `URING`) suffer the NFS O_DIRECT ceiling.
+    // The `_BUFFERED` variants and `MMAP` already read via the page cache, so the
+    // primary fd is fine there.
+    if (this->backend == Backend::AIO || this->backend == Backend::URING) {
+        if (fi.buffered_fd < 0) {
+            int bfd = ::open(fi.filename.c_str(), O_RDONLY);
+            if (bfd < 0) {
+                print_and_throw(std::runtime_error(
+                    "stream_tensor: failed to open buffered fd for " + fi.filename +
+                    ": " + std::string(strerror(errno))));
+            }
+            fi.buffered_fd = bfd;
+        }
+        fd = fi.buffered_fd;
+    }
+    const size_t hw = std::max<size_t>(1u, std::thread::hardware_concurrency());
+    // One window per thread is enough at the peak tile size; cap threads by the
+    // window count and by available host slots so slots never race.
+    const size_t num_workers = std::min<size_t>({num_windows, this->io_depth, hw});
+    char *host_base = (char*)this->host_buffer;
+
+    std::atomic<size_t> windows_read{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr first_error;
+    std::mutex err_mu;
+
+    // Each worker gets a DEDICATED, provably-disjoint staging slot (slot_ofs =
+    // worker_id * tile). A worker never touches any other worker's slot, so no
+    // two threads race on the same staging buffer regardless of window indexing.
+    auto read_one_window = [&](size_t w, size_t slot_ofs) {
         size_t X = X0 + w * tile;
-        if (X >= slice_file_hi) continue;              // past the slice
+        if (X >= slice_file_hi) return;        // past the slice
         size_t over_start = std::max(X, slice_file_lo);
         size_t over_end = std::min({X + tile, slice_file_hi, fs});
-        if (over_end <= over_start) continue;          // no slice bytes in this window
-
+        if (over_end <= over_start) return;    // no slice bytes in this window
         size_t read_len = std::min(tile, fs - X);
-        if (read_len == 0) continue;
+        if (read_len == 0) return;
         // O_DIRECT reads need an aligned length; the trailing partial window is
         // rounded up, and the memcpy below clips to `over_end`, so a short read
         // at EOF is harmless.
         size_t read_len_aligned = ROUND_UP(read_len, align);
-        if (read_len_aligned == 0) continue;
-        if (dbg) fprintf(stderr, "[ST rank=%d] pread w=%zu X=%zu len=%zu\n", this->rank, w, X, read_len);
+        if (read_len_aligned == 0) return;
+        char *slot = host_base + slot_ofs;
         ssize_t got = ::pread(fd, slot, read_len_aligned, (off_t)X);
         if (got < 0) {
-            print_and_throw(std::runtime_error(
-                "stream_tensor: pread failed at file offset " + std::to_string(X) +
-                ": " + std::string(strerror(errno))));
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!failed.exchange(true)) {
+                first_error = std::make_exception_ptr(std::runtime_error(
+                    "stream_tensor: pread failed at file offset " + std::to_string(X) +
+                    ": " + std::string(strerror(errno))));
+            }
+            return;
         }
         if ((size_t)got < (over_end - over_start)) {
-            throw std::runtime_error(
-                "stream_tensor: short read at file offset " + std::to_string(X));
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!failed.exchange(true)) {
+                first_error = std::make_exception_ptr(std::runtime_error(
+                    "stream_tensor: short read at file offset " + std::to_string(X)));
+            }
+            return;
         }
         size_t dst_ofs = over_start - args.file_offset;
         size_t staging_ofs = over_start - X;
         memcpy((char*)args.dst + dst_ofs, slot + staging_ofs,
                over_end - over_start);
-        ++windows_read;
+        windows_read.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    if (num_workers <= 1) {
+        for (size_t w = 0; w < num_windows; ++w) read_one_window(w, 0);
     }
-    (void)depth;
-    if (dbg) fprintf(stderr, "[ST rank=%d] stream_tensor EXIT n=%zu\n", this->rank, windows_read);
+    else {
+        // Stride windows across workers so each takes every kth window, giving
+        // even load distribution. Worker t uses slot t (dedicated), so staging
+        // buffers never race.
+        std::vector<std::thread> workers;
+        workers.reserve(num_workers);
+        for (size_t t = 0; t < num_workers; ++t) {
+            workers.emplace_back([&, t]() {
+                const size_t slot_ofs = t * tile;
+                for (size_t w = t; w < num_windows; w += num_workers) {
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    read_one_window(w, slot_ofs);
+                }
+            });
+        }
+        for (auto &th : workers) th.join();
+    }
+
+    if (failed.load(std::memory_order_relaxed) && first_error) {
+        std::rethrow_exception(first_error);
+    }
+    if (dbg) fprintf(stderr, "[ST rank=%d] stream_tensor EXIT n=%zu\n", this->rank, windows_read.load());
 }
 
 std::any Loader::dispatch(const RPCRequest &m) {

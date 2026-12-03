@@ -9,6 +9,7 @@ import multiprocessing.shared_memory as shared_memory
 import torch # must before instanttensor._C
 import torch.distributed as dist
 import instanttensor._C as _C
+from .posix_sem import ensure_named_semaphore
 from .resources import negotiate_resources
 from enum import Enum
 from typing import Union, Generator, Optional, Callable, Literal
@@ -657,6 +658,13 @@ class safe_open:
         self._oversize_seen = False  # whether this rank has processed an oversize tensor
         self._oversize_barrier_base = None
         self._oversize_consume_base = None
+        # Named POSIX semaphores used as blocking wakeups for the two per-tensor
+        # barriers (write-done and consume-done). Waitees park in the kernel via
+        # `sem_wait` and are woken by a peer's `sem_post` (no busy-spin, no
+        # sleep-in-loop). Correctness still comes from the monotonic marker
+        # bytes in the shared block; the semaphores only wake waiters to re-check.
+        self._oversize_write_sem = None
+        self._oversize_consume_sem = None
 
         debug_log(f"[DGN rank={getattr(self,'rank','?')} pid={os.getpid()}] safe_open.__init__ start (module {__file__})")
         config = resolve_open_config(
